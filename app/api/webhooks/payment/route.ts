@@ -1,6 +1,7 @@
-import { NextResponse }       from 'next/server'
+import { NextResponse, after } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createHmac }         from 'crypto'
+import { emitContestEntered } from '@/lib/shiftup/webhook'
 
 // ── Runtime config ────────────────────────────────────────────────────────────
 // Force dynamic so Next.js does not cache this route.
@@ -123,6 +124,8 @@ export async function POST(request: Request) {
     if (joinErr) {
       console.error('[webhooks/payment] contest_entries insert error:', joinErr)
       // Still return 200 so Flatpay does not retry endlessly; log for manual review
+    } else {
+      after(() => emitContestEntered(admin, intent.user_id, intent.contest_id))
     }
   }
 

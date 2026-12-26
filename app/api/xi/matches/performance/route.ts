@@ -1,41 +1,30 @@
 /**
  * POST /api/xi/matches/performance
  *
- * Called by ClubPulse at end of match to sync a player's performance and
+ * Called by SHIFTUP at end of match to sync a player's performance and
  * receive calculated fantasy + rewards points back.
  * Authentication: Bearer token (XI_API_KEY) — server-to-server only.
  *
- * Request body:
- *   {
- *     xi_user_id:    string
- *     match_id:      string   (ClubPulse match UUID)
- *     player_role:   'batsman' | 'bowler' | 'all_rounder' | 'wicket_keeper'
- *     is_captain:    boolean
- *     is_vice_captain: boolean
- *     // batting
- *     runs_scored:   number
- *     balls_faced:   number
- *     fours:         number
- *     sixes:         number
- *     did_not_bat:   boolean
- *     // bowling
- *     wickets:       number
- *     maidens:       number
- *     dot_balls:     number
- *     // fielding
- *     catches:       number
- *     stumpings:     number
- *     run_outs:      number
- *   }
+ * Flat JSON body (required: xi_user_id, match_id):
+ *   xi_user_id       uuid      XI user (from /api/xi/users/create)
+ *   match_id         uuid      SHIFTUP match id
+ *   match_date       "YYYY-MM-DD"   optional
+ *   opposition       string         optional
+ *   runs_scored, balls_faced, fours, sixes          int >= 0  (default 0)
+ *   overs_bowled     number >= 0, cricket notation e.g. 3.4 (default 0)
+ *   runs_conceded, wickets, catches, run_outs, stumpings   int >= 0 (default 0)
+ *   player_of_match  boolean (default false)
+ *   Optional, backwards compatible: player_role, is_captain, is_vice_captain,
+ *   did_not_bat, maidens, dot_balls
  *
- * Response:
- *   200  {
- *          fantasy_points:    number,
- *          rewards_points:    number,
- *          new_wallet_balance: number,
- *          tier_multiplier:   number,
- *          breakdown: { batting: number, bowling: number, fielding: number, bonuses: number }
- *        }
+ * Idempotent on (xi_user_id, match_id): resending the same stats changes
+ * nothing; resending corrected stats credits only the difference.
+ *
+ * Response 200: { fantasy_points, rewards_points, new_wallet_balance,
+ *   tier_multiplier, breakdown, already_recorded, rewards_delta }
+ * Errors: 400 invalid body · 401 · 404 XI user not found · 500
+ * Scoring note: overs_bowled, runs_conceded and player_of_match are stored but
+ * do not change points (scoring rules are unchanged).
  */
 
 import { NextRequest, NextResponse } from 'next/server'
@@ -100,12 +89,18 @@ function pointsBreakdown(perf: Partial<MatchPerformance>, basePoints: number) {
   return { batting, bowling, fielding, bonuses }
 }
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const COUNT_FIELDS = [
+  'runs_scored', 'balls_faced', 'fours', 'sixes', 'wickets', 'catches',
+  'run_outs', 'stumpings', 'runs_conceded', 'maidens', 'dot_balls',
+] as const
+
 export async function POST(req: NextRequest) {
   // ── Auth ─────────────────────────────────────────────────────────────────
   const authError = verifyXiApiKey(req)
   if (authError) return authError
 
-  // ── Parse body ───────────────────────────────────────────────────────────
+  // ── Parse + validate body ────────────────────────────────────────────────
   let body: Record<string, unknown>
   try {
     body = await req.json()
@@ -113,98 +108,103 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
 
-  const xi_user_id      = body.xi_user_id      as string | undefined
-  const match_id        = body.match_id         as string | undefined
-  const is_captain      = Boolean(body.is_captain)
-  const is_vice_captain = Boolean(body.is_vice_captain)
-
-  if (!xi_user_id || !match_id) {
+  const xi_user_id = String(body.xi_user_id ?? '')
+  const match_id   = String(body.match_id ?? '')
+  if (!UUID_RE.test(xi_user_id) || !UUID_RE.test(match_id)) {
     return NextResponse.json(
-      { error: 'Missing required fields: xi_user_id, match_id' },
+      { error: 'xi_user_id and match_id are required and must be UUIDs' },
       { status: 400 },
     )
   }
+
+  const counts: Record<string, number> = {}
+  for (const f of COUNT_FIELDS) {
+    const v = body[f] === undefined || body[f] === null ? 0 : Number(body[f])
+    if (!Number.isInteger(v) || v < 0 || v > 10000) {
+      return NextResponse.json({ error: `${f} must be a non-negative integer` }, { status: 400 })
+    }
+    counts[f] = v
+  }
+
+  const overs = body.overs_bowled === undefined || body.overs_bowled === null ? 0 : Number(body.overs_bowled)
+  // cricket notation: whole overs + 0-5 balls (3.4 = 3 overs 4 balls)
+  if (!Number.isFinite(overs) || overs < 0 || overs > 100 || Math.round((overs % 1) * 10) > 5 ||
+      Math.abs(overs * 10 - Math.round(overs * 10)) > 1e-6) {
+    return NextResponse.json({ error: 'overs_bowled must be cricket notation, e.g. 3.4' }, { status: 400 })
+  }
+
+  const match_date = body.match_date == null || body.match_date === '' ? null : String(body.match_date)
+  if (match_date && (!/^\d{4}-\d{2}-\d{2}$/.test(match_date) || Number.isNaN(Date.parse(match_date)))) {
+    return NextResponse.json({ error: 'match_date must be YYYY-MM-DD' }, { status: 400 })
+  }
+  const opposition = body.opposition == null ? null : String(body.opposition).trim().slice(0, 120) || null
+
+  const is_captain      = Boolean(body.is_captain)
+  const is_vice_captain = Boolean(body.is_vice_captain)
 
   const admin = createAdminClient()
 
   // ── Look up XI user + tier ────────────────────────────────────────────────
   const { data: xiUser, error: userErr } = await admin
     .from('xi_users')
-    .select('id, wallet_balance, tier')
+    .select('id, tier')
     .eq('id', xi_user_id)
     .maybeSingle()
 
-  if (userErr || !xiUser) {
-    return NextResponse.json({ error: 'XI user not found' }, { status: 404 })
-  }
-
-  // ── Build performance object for scoring lib ──────────────────────────────
-  const perf: Partial<MatchPerformance> = {
-    player_role:  body.player_role  as MatchPerformance['player_role'] | undefined,
-    runs_scored:  Number(body.runs_scored  ?? 0),
-    balls_faced:  Number(body.balls_faced  ?? 0),
-    fours:        Number(body.fours        ?? 0),
-    sixes:        Number(body.sixes        ?? 0),
-    did_not_bat:  Boolean(body.did_not_bat),
-    wickets:      Number(body.wickets      ?? 0),
-    maidens:      Number(body.maidens      ?? 0),
-    dot_balls:    Number(body.dot_balls    ?? 0),
-    catches:      Number(body.catches      ?? 0),
-    stumpings:    Number(body.stumpings    ?? 0),
-    run_outs:     Number(body.run_outs     ?? 0),
-  }
+  if (userErr) return NextResponse.json({ error: 'Lookup failed' }, { status: 500 })
+  if (!xiUser) return NextResponse.json({ error: 'XI user not found' }, { status: 404 })
 
   // ── Calculate points ──────────────────────────────────────────────────────
+  const perf: Partial<MatchPerformance> = {
+    player_role: body.player_role as MatchPerformance['player_role'] | undefined,
+    runs_scored: counts.runs_scored,
+    balls_faced: counts.balls_faced,
+    fours:       counts.fours,
+    sixes:       counts.sixes,
+    did_not_bat: Boolean(body.did_not_bat),
+    wickets:     counts.wickets,
+    maidens:     counts.maidens,
+    dot_balls:   counts.dot_balls,
+    catches:     counts.catches,
+    stumpings:   counts.stumpings,
+    run_outs:    counts.run_outs,
+  }
+
   const basePoints    = computeBasePoints(perf)
   const fantasyPoints = applyMultiplier(basePoints, is_captain, is_vice_captain)
   const multiplier    = tierMultiplier(xiUser.tier ?? 'bronze')
   const rewardsPoints = Math.round(fantasyPoints * multiplier * REWARDS_SCALE)
-  const newBalance    = (xiUser.wallet_balance ?? 0) + rewardsPoints
 
-  // ── Persist performance record ────────────────────────────────────────────
-  const { error: perfErr } = await admin
-    .from('xi_match_performances')
-    .upsert(
-      {
-        xi_user_id,
-        match_id,
-        ...perf,
-        base_points:     basePoints,
-        fantasy_points:  fantasyPoints,
-        rewards_earned:  rewardsPoints,
-      },
-      { onConflict: 'xi_user_id,match_id' },
-    )
-
-  if (perfErr) {
-    console.error('[xi/matches/performance] upsert error:', perfErr)
-    // Non-fatal: still return points so ClubPulse can store them
-  }
-
-  // ── Update wallet balance ─────────────────────────────────────────────────
-  const { error: walletErr } = await admin
-    .from('xi_users')
-    .update({ wallet_balance: newBalance })
-    .eq('id', xi_user_id)
-
-  if (walletErr) {
-    console.error('[xi/matches/performance] wallet update error:', walletErr)
-  }
-
-  // ── Insert wallet transaction log ─────────────────────────────────────────
-  await admin.from('xi_wallet_transactions').insert({
-    xi_user_id,
-    amount:      rewardsPoints,
-    category:    'match_performance',
-    reference:   match_id,
-    balance_after: newBalance,
+  // ── Persist atomically: upsert on (xi_user_id, match_id) + credit the delta ─
+  const { data: result, error: rpcErr } = await admin.rpc('xi_record_performance', {
+    p_xi_user_id: xi_user_id,
+    p_match_id:   match_id,
+    p_stats: {
+      ...perf,
+      match_date, opposition,
+      overs_bowled:    overs,
+      runs_conceded:   counts.runs_conceded,
+      player_of_match: Boolean(body.player_of_match),
+    },
+    p_base:    basePoints,
+    p_fantasy: fantasyPoints,
+    p_rewards: rewardsPoints,
   })
 
+  if (rpcErr || !result) {
+    if (rpcErr?.code === 'P0002') return NextResponse.json({ error: 'XI user not found' }, { status: 404 })
+    console.error('[xi/matches/performance] rpc error:', rpcErr)
+    return NextResponse.json({ error: 'Failed to record performance' }, { status: 500 })
+  }
+
+  const r = result as { new_wallet_balance: number; rewards_delta: number; already_recorded: boolean }
   return NextResponse.json({
     fantasy_points:     fantasyPoints,
     rewards_points:     rewardsPoints,
-    new_wallet_balance: newBalance,
+    new_wallet_balance: r.new_wallet_balance,
     tier_multiplier:    multiplier,
     breakdown:          pointsBreakdown(perf, basePoints),
+    already_recorded:   r.already_recorded,
+    rewards_delta:      r.rewards_delta,
   })
 }

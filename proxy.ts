@@ -12,6 +12,7 @@ const PUBLIC_PREFIXES = [
   '/login',
   '/signup',
   '/auth/callback',
+  '/auth/shiftup-sso', // Signed single-use SSO launch from SHIFTUP (token verified in the route)
   '/xi',           // The XI platform hub
   '/club-home',    // Public club landing pages
   '/api/webhook',  // Stripe webhook — must be publicly accessible
@@ -25,6 +26,16 @@ export async function proxy(request: NextRequest) {
   // "sloughfantasycricket.co.uk" both match the same key.
   const hostname = rawHost.replace(/^www\./, '').replace(/:\d+$/, '')
   const { pathname } = request.nextUrl
+
+  // ── Server-to-server API — never touch the browser session or redirect ─────
+  // /api/xi/* is called by SHIFTUP's servers with `Authorization: Bearer
+  // <XI_API_KEY>`. There is no cookie session, so the login redirect below
+  // would answer 307 -> /login. Every route under /api/xi/ verifies the
+  // bearer key itself (lib/xi/auth.ts), so skipping session handling here
+  // does not make anything public.
+  if (pathname.startsWith('/api/xi/')) {
+    return NextResponse.next()
+  }
 
   // ── Domain-based rewrites (root path only) ────────────────────────────────
   // These happen before auth so that public landing pages aren't gated.

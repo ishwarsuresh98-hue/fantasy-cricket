@@ -1,7 +1,8 @@
-import { NextResponse }    from 'next/server'
+import { NextResponse, after } from 'next/server'
 import { createClient }    from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import type { ContestTeamPlayer } from '@/types'
+import { emitContestEntered }  from '@/lib/shiftup/webhook'
 
 // ── POST /api/contests/[id]/pick-team ─────────────────────────────────────────
 //
@@ -181,6 +182,7 @@ export async function POST(
       console.error('[pick-team] free join error:', joinErr)
       return NextResponse.json({ error: joinErr.message }, { status: 500 })
     }
+    after(() => emitContestEntered(admin, user.id, contestId))
     return NextResponse.json({ ok: true, joined: true })
   }
 
@@ -239,6 +241,7 @@ export async function POST(
       return NextResponse.json({ error: joinErr.message }, { status: 500 })
     }
 
+    after(() => emitContestEntered(admin, user.id, contestId))
     return NextResponse.json({ ok: true, joined: true, wallet_balance: newBalance })
   }
 
