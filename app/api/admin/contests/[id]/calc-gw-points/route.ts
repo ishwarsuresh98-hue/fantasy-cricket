@@ -1,8 +1,9 @@
-import { NextResponse }    from 'next/server'
+import { NextResponse, after } from 'next/server'
 import { createClient }    from '@/lib/supabase/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { computeBasePoints } from '@/lib/scoring'
 import type { ContestTeamPlayer } from '@/types'
+import { emitContestResults } from '@/lib/shiftup/webhook'
 
 // ── POST /api/admin/contests/[id]/calc-gw-points ──────────────────────────────
 //
@@ -115,6 +116,11 @@ export async function POST(
     ?? contestId
 
   if (updatedCount > 0) {
+    // Only announce results the first time prizes are paid out
+    const { data: before } = await admin
+      .from('contests').select('prizes_distributed').eq('id', contestId).maybeSingle()
+    const firstPayout = before?.prizes_distributed === false
+
     const { error: distErr } = await admin.rpc('distribute_contest_prizes', {
       p_contest_id: contestId,
     })
@@ -129,6 +135,8 @@ export async function POST(
         prizes_error:  distErr.message,
       })
     }
+
+    if (firstPayout) after(() => emitContestResults(admin, contestId))
 
     console.log(`[calc-gw-points] Prizes distributed for contest ${contestTitle} (${contestId})`)
   }
