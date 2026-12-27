@@ -142,4 +142,9 @@
   html {
     @apply font-sans;
   }
+  /* SHIFTUP already provides the outer sidebar and top bar. */
+  html.xi-embed-shiftup [data-shiftup-back],
+  html.xi-embed-shiftup .shiftup-back-link {
+    display: none !important;
+  }
 }

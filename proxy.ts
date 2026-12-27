@@ -1,5 +1,15 @@
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
+import {
+  SHIFTUP_EMBED_COOKIE,
+  SHIFTUP_EMBED_PARAM,
+  SHIFTUP_EMBED_VALUE,
+  applyFrameHeaders,
+  detectShiftupEmbed,
+  embedCookieOptions,
+  isHttpsRequest,
+  sessionCookieOptions,
+} from '@/lib/embed/shiftup'
 
 // ── Domain → club slug mapping ────────────────────────────────────────────────
 // Add new club domains here as they go live.
@@ -20,6 +30,36 @@ const PUBLIC_PREFIXES = [
   '/api/wise',     // Wise API routes — handle their own auth internally
 ]
 
+function requestIsHttps(request: NextRequest): boolean {
+  return isHttpsRequest({
+    forwardedProto: request.headers.get('x-forwarded-proto'),
+    protocol: request.nextUrl.protocol,
+  })
+}
+
+function requestIsShiftupEmbed(request: NextRequest): boolean {
+  return detectShiftupEmbed({
+    embedParam: request.nextUrl.searchParams.get(SHIFTUP_EMBED_PARAM),
+    embedCookie: request.cookies.get(SHIFTUP_EMBED_COOKIE)?.value,
+    secFetchDest: request.headers.get('sec-fetch-dest'),
+    referer: request.headers.get('referer'),
+  })
+}
+
+function finish(request: NextRequest, response: NextResponse): NextResponse {
+  applyFrameHeaders(response.headers)
+  if (requestIsShiftupEmbed(request)) {
+    response.cookies.set(
+      SHIFTUP_EMBED_COOKIE,
+      SHIFTUP_EMBED_VALUE,
+      embedCookieOptions(requestIsHttps(request)),
+    )
+    // Never let a CDN cache a response that sets the embed cookie.
+    response.headers.set('Cache-Control', 'private, no-store')
+  }
+  return response
+}
+
 export async function proxy(request: NextRequest) {
   const rawHost = request.headers.get('host') ?? ''
   // Strip www. prefix and port so "www.sloughfantasycricket.co.uk" and
@@ -34,7 +74,7 @@ export async function proxy(request: NextRequest) {
   // bearer key itself (lib/xi/auth.ts), so skipping session handling here
   // does not make anything public.
   if (pathname.startsWith('/api/xi/')) {
-    return NextResponse.next()
+    return finish(request, NextResponse.next())
   }
 
   // ── Domain-based rewrites (root path only) ────────────────────────────────
@@ -47,25 +87,29 @@ export async function proxy(request: NextRequest) {
     if (hostname === 'the-xi.app') {
       const url = request.nextUrl.clone()
       url.pathname = '/xi'
-      return NextResponse.rewrite(url)
+      return finish(request, NextResponse.rewrite(url))
     }
 
     const clubSlug = CLUB_DOMAINS[hostname]
     if (clubSlug) {
       const url = request.nextUrl.clone()
       url.pathname = `/club-home/${clubSlug}`
-      return NextResponse.rewrite(url)
+      return finish(request, NextResponse.rewrite(url))
     }
   }
 
   // ── Supabase session refresh ───────────────────────────────────────────────
   // Must happen on every request so the session token stays fresh.
+  // Cookie flags follow the request: HTTPS uses SameSite=None; Secure so the
+  // SHIFTUP iframe can keep the signed-in session.
   let supabaseResponse = NextResponse.next({ request })
+  const cookieOptions = sessionCookieOptions(requestIsHttps(request))
 
   const supabase = createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      cookieOptions,
       cookies: {
         getAll() {
           return request.cookies.getAll()
@@ -74,7 +118,7 @@ export async function proxy(request: NextRequest) {
           cookiesToSet.forEach(({ name, value }) => request.cookies.set(name, value))
           supabaseResponse = NextResponse.next({ request })
           cookiesToSet.forEach(({ name, value, options }) =>
-            supabaseResponse.cookies.set(name, value, options)
+            supabaseResponse.cookies.set(name, value, { ...options, ...cookieOptions })
           )
         },
       },
@@ -85,15 +129,20 @@ export async function proxy(request: NextRequest) {
 
   // ── Public routes — always accessible ─────────────────────────────────────
   if (PUBLIC_PREFIXES.some((prefix) => pathname.startsWith(prefix))) {
-    return supabaseResponse
+    return finish(request, supabaseResponse)
   }
 
   // ── Protected routes — redirect to login if not authenticated ─────────────
+  // Stay inside the iframe: never bounce window.top / the SHIFTUP parent.
   if (!user) {
-    return NextResponse.redirect(new URL('/login', request.url))
+    const login = new URL('/login', request.url)
+    if (requestIsShiftupEmbed(request)) {
+      login.searchParams.set(SHIFTUP_EMBED_PARAM, SHIFTUP_EMBED_VALUE)
+    }
+    return finish(request, NextResponse.redirect(login))
   }
 
-  return supabaseResponse
+  return finish(request, supabaseResponse)
 }
 
 export const config = {

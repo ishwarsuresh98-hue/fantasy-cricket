@@ -5,20 +5,71 @@
  * consumes it exactly once, then signs the player in via a server-generated
  * Supabase magic-link token (no password, no email sent) and redirects to the
  * requested same-site path. Any failure → /login?error=sso_failed.
+ *
+ * Session cookies are written by the Supabase SSR client using SameSite=None;
+ * Secure on HTTPS so the signed-in user stays authenticated inside the
+ * SHIFTUP iframe. Embed mode (?embed=shiftup or iframe) is preserved on the
+ * post-login redirect and never navigates the SHIFTUP parent window.
  */
 
+import { cookies } from 'next/headers'
 import { NextResponse, type NextRequest } from 'next/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { verifySsoToken, safeRedirectPath } from '@/lib/xi/sso'
+import {
+  SHIFTUP_EMBED_COOKIE,
+  SHIFTUP_EMBED_PARAM,
+  SHIFTUP_EMBED_VALUE,
+  applyFrameHeaders,
+  detectShiftupEmbed,
+  embedCookieOptions,
+  isHttpsRequest,
+  withShiftupEmbedParam,
+} from '@/lib/embed/shiftup'
 
 const HEADERS = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' }
 
+function ssoEmbed(request: NextRequest): boolean {
+  return detectShiftupEmbed({
+    embedParam: request.nextUrl.searchParams.get(SHIFTUP_EMBED_PARAM),
+    embedCookie: request.cookies.get(SHIFTUP_EMBED_COOKIE)?.value,
+    secFetchDest: request.headers.get('sec-fetch-dest'),
+    referer: request.headers.get('referer'),
+  })
+}
+
+function ssoHttps(request: NextRequest): boolean {
+  return isHttpsRequest({
+    forwardedProto: request.headers.get('x-forwarded-proto'),
+    protocol: request.nextUrl.protocol,
+  })
+}
+
+async function markEmbed(request: NextRequest, embed: boolean) {
+  if (!embed) return
+  const store = await cookies()
+  store.set(SHIFTUP_EMBED_COOKIE, SHIFTUP_EMBED_VALUE, embedCookieOptions(ssoHttps(request)))
+}
+
+function ssoRedirect(request: NextRequest, url: URL, embed: boolean) {
+  const res = NextResponse.redirect(url, { headers: HEADERS })
+  applyFrameHeaders(res.headers)
+  if (embed) {
+    res.cookies.set(SHIFTUP_EMBED_COOKIE, SHIFTUP_EMBED_VALUE, embedCookieOptions(ssoHttps(request)))
+  }
+  return res
+}
+
 export async function GET(request: NextRequest) {
   const { searchParams, origin } = new URL(request.url)
-  const fail = (why: string) => {
+  const embed = ssoEmbed(request)
+  const fail = async (why: string) => {
     console.warn('[auth/shiftup-sso] rejected:', why)
-    return NextResponse.redirect(new URL('/login?error=sso_failed', origin), { headers: HEADERS })
+    const login = new URL('/login?error=sso_failed', origin)
+    if (embed) login.searchParams.set(SHIFTUP_EMBED_PARAM, SHIFTUP_EMBED_VALUE)
+    await markEmbed(request, embed)
+    return ssoRedirect(request, login, embed)
   }
 
   const token = searchParams.get('token') ?? ''
@@ -66,5 +117,7 @@ export async function GET(request: NextRequest) {
     await admin.from('xi_users').update({ auth_user_id: link.data.user.id }).eq('id', xid)
   }
 
-  return NextResponse.redirect(new URL(safeRedirectPath(rp), origin), { headers: HEADERS })
+  await markEmbed(request, embed)
+  const landing = withShiftupEmbedParam(safeRedirectPath(rp), embed)
+  return ssoRedirect(request, new URL(landing, origin), embed)
 }

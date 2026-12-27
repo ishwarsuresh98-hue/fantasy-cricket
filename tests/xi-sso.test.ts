@@ -4,8 +4,10 @@ import { signSsoToken, verifySsoToken, safeRedirectPath } from '@/lib/xi/sso'
 
 let admin: ReturnType<typeof fakeAdmin>
 const verifyOtp = vi.fn()
+const cookieSet = vi.fn()
 vi.mock('@/lib/supabase/admin', () => ({ createAdminClient: () => admin }))
 vi.mock('@/lib/supabase/server', () => ({ createClient: async () => ({ auth: { verifyOtp } }) }))
+vi.mock('next/headers', () => ({ cookies: async () => ({ set: cookieSet, getAll: () => [], get: () => undefined }) }))
 
 import { POST as issue } from '@/app/api/xi/sso/token/route'
 import { GET as consume } from '@/app/auth/shiftup-sso/route'
@@ -13,7 +15,7 @@ import { GET as consume } from '@/app/auth/shiftup-sso/route'
 const now = () => Math.floor(Date.now() / 1000)
 const payload = (over = {}) => ({ jti: 'j-1', xid: XID, em: 'sam@example.com', rp: '/dashboard', exp: now() + 60, ...over })
 
-beforeEach(() => { process.env.XI_API_KEY = KEY; delete process.env.XI_SSO_SECRET; verifyOtp.mockReset(); verifyOtp.mockResolvedValue({ error: null }) })
+beforeEach(() => { process.env.XI_API_KEY = KEY; delete process.env.XI_SSO_SECRET; verifyOtp.mockReset(); verifyOtp.mockResolvedValue({ error: null }); cookieSet.mockReset() })
 
 describe('token sign / verify', () => {
   it('round-trips a valid token', () => {
@@ -49,6 +51,7 @@ describe('POST /api/xi/sso/token', () => {
     expect(j.expires_in).toBe(60)
     const url = new URL(j.launch_url)
     expect(url.origin + url.pathname).toBe('https://www.the-xi.app/auth/shiftup-sso')
+    expect(url.searchParams.get('embed')).toBe('shiftup')
     const v = verifySsoToken(url.searchParams.get('token')!)
     expect(v.ok && v.payload.rp).toBe('/contests')
     expect(v.ok && v.payload.exp - now()).toBeLessThanOrEqual(60)
@@ -64,7 +67,7 @@ describe('POST /api/xi/sso/token', () => {
 })
 
 describe('GET /auth/shiftup-sso', () => {
-  const hit = (token: string) => consume(req(`/auth/shiftup-sso?token=${encodeURIComponent(token)}`, { method: 'GET', auth: null }) as never)
+  const hit = (token: string, extra = '') => consume(req(`/auth/shiftup-sso?token=${encodeURIComponent(token)}${extra}`, { method: 'GET', auth: null }) as never)
   const happy = () => {
     admin = fakeAdmin({
       'xi_sso_tokens.update': [{ data: [{ jti: 'j-1' }] }],
@@ -79,6 +82,18 @@ describe('GET /auth/shiftup-sso', () => {
     expect(res.status).toBe(307)
     expect(new URL(res.headers.get('location')!).pathname).toBe('/contests')
     expect(verifyOtp).toHaveBeenCalledWith({ type: 'magiclink', token_hash: 'h' })
+  })
+  it('preserves embed=shiftup on the post-login redirect', async () => {
+    happy()
+    const res = await hit(signSsoToken(payload({ rp: '/contests' })), '&embed=shiftup')
+    expect(res.status).toBe(307)
+    const loc = new URL(res.headers.get('location')!)
+    expect(loc.pathname).toBe('/contests')
+    expect(loc.searchParams.get('embed')).toBe('shiftup')
+    expect(res.headers.get('content-security-policy')).toContain("frame-ancestors 'self' https://www.shiftup.club https://shiftup.club")
+    expect(res.headers.get('x-frame-options')).toBeNull()
+    const setCookie = res.headers.getSetCookie?.() ?? [res.headers.get('set-cookie') ?? '']
+    expect(setCookie.join('\n')).toMatch(/xi_embed=shiftup/i)
   })
   it('rejects a token that was already used (single use)', async () => {
     happy()
