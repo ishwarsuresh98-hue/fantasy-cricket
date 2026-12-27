@@ -9,6 +9,13 @@ import { useEffect } from 'react'
 export default function PWARegister() {
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return
+    // Service workers inside a cross-site SHIFTUP iframe are unreliable and
+    // can intercept navigations; skip registration when framed.
+    try {
+      if (window.self !== window.top) return
+    } catch {
+      return
+    }
 
     navigator.serviceWorker
       .register('/sw.js', { scope: '/' })

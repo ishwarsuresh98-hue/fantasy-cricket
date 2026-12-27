@@ -59,7 +59,7 @@ export async function POST(req: NextRequest) {
   const base  = (process.env.XI_PUBLIC_URL ?? 'https://www.the-xi.app').replace(/\/+$/, '')
 
   return NextResponse.json(
-    { launch_url: `${base}/auth/shiftup-sso?token=${encodeURIComponent(token)}`, expires_in: SSO_TTL_SECONDS },
+    { launch_url: `${base}/auth/shiftup-sso?token=${encodeURIComponent(token)}&embed=shiftup`, expires_in: SSO_TTL_SECONDS },
     { headers: NO_STORE },
   )
 }
